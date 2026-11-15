@@ -248,6 +248,55 @@ static void test_alloc_free_alloc_determinism(void) {
     dump_free_list("determinism cycles");
 }
 
+/* ============================= TEST 5 ===================================
+ * Split ladder: one minimal (1-page) allocation out of a fresh 64 KB chunk
+ * must recursively split that chunk down to class 0, leaving EXACTLY ONE free
+ * buddy parked in each intermediate class (3, 2, 1, 0).  Freeing that single
+ * page must then coalesce the whole ladder back up into a MAX_CHUNK_SIZE chunk.
+ *
+ * This isolates the split/coalesce symmetry on a single top chunk, checking the
+ * exact *shape* of the free list rather than just the byte totals.
+ */
+static void test_split_ladder(void) {
+    printf("\nTest 5: one page splits a 64 KB chunk into a buddy ladder\n");
+    setup();
+
+    int top_before = count_chunks(MAX_LIST_IDX);
+
+    /* Smallest possible request: 1 page -> class 0. */
+    void *p = buddy_obj_alloc(PAGE_SIZE);
+    CHECK(p != NULL, "1-page allocation succeeds\n");
+
+    /* One whole top chunk was consumed to satisfy the split. */
+    CHECK(count_chunks(MAX_LIST_IDX) == top_before - 1,
+          "one top-class chunk was taken to split (%d -> %d)\n",
+          top_before, count_chunks(MAX_LIST_IDX));
+
+    /* Each intermediate class should hold exactly one freed buddy. */
+    for (int i = 0; i < MAX_LIST_IDX; i++) {
+        CHECK(count_chunks(i) == 1,
+              "class %d (%d pages) holds exactly one free buddy\n", i, 1 << i);
+    }
+
+    /* Only the one page we were handed is outstanding. */
+    CHECK(total_free_bytes() == arena_bytes() - PAGE_SIZE,
+          "exactly one page is outstanding after the split\n");
+    dump_free_list("1-page split");
+
+    /* Give the page back: the ladder must coalesce fully back to the top. */
+    buddy_obj_free(PAGE_SIZE, p);
+
+    for (int i = 0; i < MAX_LIST_IDX; i++) {
+        CHECK(count_chunks(i) == 0,
+              "class %d is empty again after coalescing\n", i);
+    }
+    CHECK(count_chunks(MAX_LIST_IDX) == top_before,
+          "top class is whole again (%d chunks)\n", top_before);
+    CHECK(total_free_bytes() == arena_bytes(),
+          "all bytes reclaimed after the ladder coalesces\n");
+    dump_free_list("ladder reclaim");
+}
+
 int main(void) {
     printf("=== buddy allocator functional tests ===\n");
     printf("(arena = %ld bytes, upper half handed out as %d x %d-byte chunks)\n",
@@ -257,6 +306,7 @@ int main(void) {
     test_exhaustion_then_free();
     test_oversized_request();
     test_alloc_free_alloc_determinism();
+    test_split_ladder();
 
     printf("\n=== summary: %d checks, %d failed ===\n",
            checks_run, checks_failed);
